@@ -1,3 +1,4 @@
+import { once } from 'node:events'
 import { createRequire } from 'node:module'
 import { spawn, type ChildProcess } from 'node:child_process'
 import fs from 'node:fs'
@@ -6,7 +7,7 @@ import path from 'node:path'
 import { expect, test, vi } from 'vitest'
 
 const require = createRequire(import.meta.url)
-const { stageWindowsUpdate, waitForExit } = require('./portable-update.cjs')
+const { stageWindowsUpdate, startAndVerify, waitForExit } = require('./portable-update.cjs')
 
 function write(root: string, name: string, content: string) {
     const file = path.join(root, name)
@@ -59,6 +60,7 @@ test.skipIf(process.platform !== 'win32')('detached Windows helper waits for shu
         fs.mkdirSync(path.join(source, 'bin'))
         fs.copyFileSync(process.execPath, path.join(source, 'bin/node.exe'))
         vi.stubEnv('RISUBARD_DATA_ROOT', path.join(root, 'save'))
+        vi.stubEnv('RISUBARD_UPDATE_HIDE_CONSOLE', '1')
         parent = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], { windowsHide: true, stdio: 'ignore' })
         parentClosed = new Promise(resolve => parent!.once('close', () => resolve()))
         expect(parent.pid).toBeTypeOf('number')
@@ -84,6 +86,10 @@ test.skipIf(process.platform !== 'win32')('detached Windows helper waits for shu
         expect(fs.readFileSync(path.join(root, 'RisuBard.exe'), 'utf8')).toBe('existing launcher')
         await until(() => !fs.existsSync(path.join(root, '.update-tmp')))
         expect(fs.readFileSync(path.join(root, 'update.log'), 'utf8')).toContain('Update complete: v0.9.35')
+        // The helper must exit on its own once the replacement console server is ready,
+        // rather than lingering in the background for the lifetime of the server.
+        await helperClosed
+        expect(await (await fetch(`http://127.0.0.1:${ready.port}`)).text()).toBe('0.9.35')
     } finally {
         vi.unstubAllEnvs()
         if (!serverPid) {
@@ -103,5 +109,26 @@ test.skipIf(process.platform !== 'win32')('detached Windows helper waits for shu
             }
             await fs.promises.rm(directory, { recursive: true, force: true, maxRetries: 20, retryDelay: 100 })
         }
+    }
+}, 30000)
+
+test.skipIf(process.platform !== 'win32')('startAndVerify returns an EventEmitter handle compatible with portable-smoke', async () => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'risubard-smoke-handle-'))
+    try {
+        write(root, 'server/node/server.cjs', `
+            const server = require('node:http').createServer((req, res) => res.end('ok'));
+            server.listen(0, '127.0.0.1', () => console.log('[Server] HTTP server is running.'));
+        `)
+        fs.mkdirSync(path.join(root, 'bin'))
+        fs.copyFileSync(process.execPath, path.join(root, 'bin/node.exe'))
+        const child = await startAndVerify(root, { ...process.env, RISUBARD_UPDATE_HIDE_CONSOLE: '1' }, 15000)
+        expect(child.pid).toBeTypeOf('number')
+        expect(child.detachedConsole).toBe(true)
+        const closed = once(child, 'close')
+        child.kill()
+        await closed
+        await waitForExit(child.pid, 5000)
+    } finally {
+        await fs.promises.rm(root, { recursive: true, force: true, maxRetries: 20, retryDelay: 100 })
     }
 }, 30000)
